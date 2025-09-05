@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>KR→EN Timed Reveal</title>
+<style>
+  :root{
+    --bg:#0b1020;
+    --text:#e6ecff;
+    --muted:#9fb4ff;
+    --card:#121933;
+    --border:#2a3357;
+    --accent:#6aa7ff;
+    --good:#22c55e;
+  }
+  :root.light{
+    --bg:#f7f8fc;
+    --text:#0f172a;
+    --muted:#5b6d8a;
+    --card:#ffffff;
+    --border:#d8dee9;
+    --accent:#2257e6;
+    --good:#16a34a;
+  }
+  body{margin:0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Inter, Helvetica, Arial, "Apple Color Emoji", "Segoe UI Emoji"; background:var(--bg); color:var(--text);}
+  .wrap{max-width:900px; margin:24px auto; padding:20px;}
+  .card{background:var(--card); border:1px solid var(--border); border-radius:14px; padding:18px 18px 22px; box-shadow:0 10px 30px rgba(0,0,0,.35);}
+  .row{display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:12px;}
+  input[type="file"], select, button{
+    background:#101737; color:var(--text); border:1px solid var(--border); border-radius:10px; padding:8px 12px; font-size:15px;
+  }
+  button{cursor:pointer} button:hover{filter:brightness(1.06)}
+  .muted{color:var(--muted); font-size:13px}
+  #ko{font-size:26px; line-height:1.5; margin-top:6px;}
+  #en{font-size:22px; line-height:1.5; margin-top:10px; opacity:0; transition:opacity .25s ease;}
+  #en.shown{opacity:1}
+  .progress{font-size:13px; color:var(--muted);}
+  .badge{display:inline-block; border:1px solid var(--border); border-radius:999px; padding:2px 10px; font-size:12px; color:var(--muted);}
+  .hint{margin-top:10px; font-size:13px; color:var(--muted);}
+  .title{font-size:18px; color:var(--muted);}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <div class="row" style="justify-content:space-between">
+        <div>
+          <div style="font-weight:600; font-size:20px;">KR→EN Timed Reveal</div>
+          <div class="title" id="setTitle">세트를 불러오세요</div>
+        </div>
+        <div class="progress"><span id="pos">0</span>/<span id="total">0</span></div>
+      </div>
+
+      
+      <div class="row" id="controlsRow">
+        <label class="muted">속도
+          <select id="speedSelect">
+            <option value="0.7">빠르게</option>
+            <option value="1.0" selected>보통</option>
+            <option value="0.5">느리게</option>
+          </select>
+        </label>
+        <label class="muted"><input type="checkbox" id="loopToggle"> 완료 후 반복</label>
+        <button id="themeBtn" class="muted" title="테마 전환">🌙/☀️ Theme</button>
+      </div>
+
+      <div class="row">
+        <input type="file" id="jsonFile" accept=".json" />
+        <select id="setSelect" style="display:none"></select>
+        <span class="badge" id="timerBadge" title="현재 문장 한국어 단독 표시 시간">-- ms</span>
+      </div>
+
+      <div id="ko">한국어 문장이 여기에 표시됩니다.</div>
+      <div id="en">English sentence will appear after the timer.</div>
+
+      <div class="hint">Enter ⏎ : 다음 단계 (아직 영어가 숨겨져 있으면 즉시 공개, 이미 공개된 상태면 다음 문장)</div>
+    </div>
+  </div>
+
+<script>
+// --------------- JSON parsing (flexible) ---------------
+function coerceSets(schema){
+  // Returns array of {title, items:[ [ko,en], ... ]}
+  function mapBody(body){
+    if(!Array.isArray(body)) return [];
+    return body.map((it, j)=>{
+      const en = it.english ?? it.English ?? it.EN ?? "";
+      const ko = it.korean ?? it.Korean ?? it.KO ?? "";
+      if(!en || !ko) throw new Error(`문장 ${j+1}에 english/korean 누락`);
+      return [ko, en];
+    });
+  }
+
+  if(Array.isArray(schema)){
+    // Maybe a list of sets or a list of items
+    if(schema.length && schema[0] && typeof schema[0] === 'object' && ('body' in schema[0])){
+      return schema.map((s, i)=>({ title: s.title || `Imported Set ${i+1}`, items: mapBody(s.body) }));
+    } else {
+      return [{ title: "Imported Set", items: mapBody(schema) }];
+    }
+  } else if(schema && typeof schema === 'object'){
+    if(Array.isArray(schema.sets)){
+      return schema.sets.map((s, i)=>({ title: s.title || `Imported Set ${i+1}`, items: mapBody(s.body) }));
+    }
+    // Fallback: first array-valued key
+    for(const k of Object.keys(schema)){
+      if(Array.isArray(schema[k])){
+        const arr = schema[k];
+        if(arr.length && arr[0] && typeof arr[0] === 'object' && ('body' in arr[0])){
+          return arr.map((s, i)=>({ title: s.title || `Imported Set ${i+1}`, items: mapBody(s.body) }));
+        } else {
+          return [{ title: "Imported Set", items: mapBody(arr) }];
+        }
+      }
+    }
+  }
+  throw new Error("유효한 JSON 구조를 찾을 수 없습니다.");
+}
+
+// --------------- Timing logic ---------------
+
+function formatMs(ms){
+  if(ms < 1000) return ms + " ms";
+  return (ms/1000).toFixed(1) + " s";
+}
+
+function estimateMs(ko){
+  // Use non-space character count; 60ms per char; clamp to [1200, 9000]
+  const len = ko.replace(/\s/g, "").length;
+  let ms = Math.round(60 * len);
+  ms = Math.round(ms * speedFactor * 40);
+  return Math.max(800, Math.min(480000, ms));
+}
+
+// --------------- App state ---------------
+let sets = [];       // {title, items:[[ko,en], ...]}
+let items = [];      // current set items
+let idx = 0;         // current index
+let timer = null;    // timeout id
+let countdown = null;  // interval id for remaining time
+let deadline = 0;      // timestamp when reveal should happen
+let revealed = false;
+
+const els = {
+  jsonFile: document.getElementById('jsonFile'),
+  setSelect: document.getElementById('setSelect'),
+  setTitle: document.getElementById('setTitle'),
+  ko: document.getElementById('ko'),
+  en: document.getElementById('en'),
+  pos: document.getElementById('pos'),
+  total: document.getElementById('total'),
+  timerBadge: document.getElementById('timerBadge')
+};
+
+// ---- Theme handling ----
+(function(){
+  const root = document.documentElement;
+  const saved = localStorage.getItem('tr_theme'); // 'dark' | 'light' | null
+  if(saved === 'light'){ root.classList.add('light'); }
+  const btn = document.getElementById('themeBtn');
+  function updateBtn(){
+    const isLight = root.classList.contains('light');
+    btn.textContent = isLight ? '☀️ Light' : '🌙 Dark';
+  }
+  btn.addEventListener('click', ()=>{
+    root.classList.toggle('light');
+    localStorage.setItem('tr_theme', root.classList.contains('light') ? 'light' : 'dark');
+    updateBtn();
+  });
+  updateBtn();
+})();
+
+// ---- Speed & Loop ----
+let speedFactor = parseFloat(localStorage.getItem('tr_speed') || '1.0');
+// map old slow (1.5) to new fastest (0.5)
+if(speedFactor === 1.5){ speedFactor = 0.5; localStorage.setItem('tr_speed','0.5'); }
+let loop = localStorage.getItem('tr_loop') === '1';
+
+const speedSelect = document.getElementById('speedSelect');
+const loopToggle = document.getElementById('loopToggle');
+speedSelect.value = String(speedFactor.toFixed(1));
+loopToggle.checked = loop;
+
+speedSelect.addEventListener('change', ()=>{
+  speedFactor = parseFloat(speedSelect.value || '1.0');
+  localStorage.setItem('tr_speed', String(speedFactor));
+  // 재계산: 현재 문장의 타이머를 다시 세팅
+  if(items.length && idx < items.length){
+    const [ko] = items[idx];
+    const ms = estimateMs(ko);
+    deadline = Date.now() + ms;
+    els.timerBadge.textContent = '남은: ' + formatMs(ms);
+    clearTimer();
+    countdown = setInterval(()=>{
+      const remain = Math.max(0, deadline - Date.now());
+      els.timerBadge.textContent = '남은: ' + formatMs(remain);
+      if(remain <= 0){ clearInterval(countdown); countdown = null; }
+    }, 50);
+    timer = setTimeout(revealNow, ms);
+  }
+});
+
+loopToggle.addEventListener('change', ()=>{
+  loop = loopToggle.checked;
+  localStorage.setItem('tr_loop', loop ? '1' : '0');
+});
+
+
+function clearTimer(){ if(timer){ clearTimeout(timer); timer = null; } if(countdown){ clearInterval(countdown); countdown = null; } }
+
+function showCurrent(){
+  if(idx >= items.length){
+    if(loop){
+      idx = 0;
+    }else{
+      els.ko.textContent = "완료! 🎉";
+      els.en.textContent = "모든 문장을 끝냈습니다.";
+      els.en.classList.add('shown');
+      els.pos.textContent = items.length;
+      els.timerBadge.textContent = "-- ms";
+      return;
+    }
+  }
+  const [ko, en] = items[idx];
+  // set texts
+  els.ko.textContent = ko;
+  els.en.textContent = en;
+  // hide en first
+  revealed = false;
+  els.en.classList.remove('shown');
+  // update progress
+  els.pos.textContent = idx + 1;
+  els.total.textContent = items.length;
+  // compute and schedule reveal
+  const ms = estimateMs(ko);
+  deadline = Date.now() + ms;
+  els.timerBadge.textContent = '남은: ' + formatMs(ms);
+  clearTimer();
+  // countdown updater
+  countdown = setInterval(()=>{
+    const remain = Math.max(0, deadline - Date.now());
+    els.timerBadge.textContent = '남은: ' + formatMs(remain);
+    if(remain <= 0){ clearInterval(countdown); countdown = null; }
+  }, 50);
+  timer = setTimeout(()=>{
+    revealNow();
+  }, ms);
+}
+
+function revealNow(){
+  clearTimer();
+  if(!revealed){
+    els.en.classList.add('shown');
+    revealed = true;
+    els.timerBadge.textContent = '남은: 0 ms';
+  }
+}
+
+function next(){
+  clearTimer();
+  idx++;
+  showCurrent();
+}
+
+function onEnter(){
+  if(items.length === 0) return;
+  if(!revealed){ revealNow(); }
+  else { next(); }
+}
+
+
+// ---- Click-to-advance (card click behaves like Enter) ----
+document.querySelector('.card').addEventListener('click', (e)=>{
+  // Avoid clicks on interactive controls
+  const tag = (e.target.tagName || '').toLowerCase();
+  if(['select','button','input','label','option'].includes(tag)) return;
+  onEnter();
+});
+
+// --------------- Events ---------------
+document.addEventListener('keydown', (e)=>{
+  if(e.key === 'Enter'){
+    e.preventDefault();
+    onEnter();
+  }
+});
+
+els.setSelect.addEventListener('change', ()=>{
+  const i = els.setSelect.selectedIndex;
+  if(i >= 0){
+    items = sets[i].items.slice();
+    idx = 0;
+    els.setTitle.textContent = sets[i].title;
+    showCurrent();
+  }
+});
+
+els.jsonFile.addEventListener('change', ()=>{
+  const file = els.jsonFile.files && els.jsonFile.files[0];
+  if(!file) return;
+  const reader = new FileReader();
+  reader.onerror = ()=> alert("파일 읽기 오류");
+  reader.onload = ()=>{
+    try{
+      const data = JSON.parse(reader.result);
+      sets = coerceSets(data);
+      if(sets.length === 0) throw new Error("세트가 비어 있습니다.");
+      // Populate select if multi
+      if(sets.length > 1){
+        els.setSelect.style.display = "";
+        els.setSelect.innerHTML = "";
+        sets.forEach((s, i)=>{
+          const opt = document.createElement('option');
+          opt.value = String(i);
+          opt.textContent = s.title;
+          els.setSelect.appendChild(opt);
+        });
+        els.setSelect.selectedIndex = 0;
+      }else{
+        els.setSelect.style.display = "none";
+      }
+      // set items & start
+      items = sets[0].items.slice();
+      idx = 0;
+      els.setTitle.textContent = sets[0].title;
+      showCurrent();
+    }catch(err){
+      console.error(err);
+      alert("JSON 파싱 실패: " + (err && err.message ? err.message : String(err)));
+    }
+  };
+  reader.readAsText(file, "utf-8");
+});
+
+// Initial state
+els.ko.textContent = "왼쪽 상단에서 JSON 파일을 불러오세요.";
+els.en.textContent = "한국어만 먼저 보여준 후, 자동으로 영어가 공개됩니다. Enter로 다음 문장으로 이동.";
+els.en.classList.remove('shown');
+els.pos.textContent = "0";
+els.total.textContent = "0";
+els.timerBadge.textContent = "-- ms";
+</script>
+</body>
+</html>
